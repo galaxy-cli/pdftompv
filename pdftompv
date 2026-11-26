@@ -9,13 +9,18 @@
 #
 # Project: https://github.com/galaxy-cli/pdftompv
 
-VERSION="1.9.9"
+VERSION="1.13.0"
 PROGNAME=$(basename "$0")
 SELECTED_VOICE="en-US-AriaNeural"
-declare -a WORK_DIRS=()
+SPEECH_RATE="+25%"
+CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/pdftompv"
+WORK_DIRS=()
+CHILD_PIDS=()
 
 cleanup() {
-    [ -n "$EVINCE_PID" ] && kill "$EVINCE_PID" 2>/dev/null
+    tput cnorm 2>/dev/null || true
+    [ -n "${EVINCE_PID:-}" ] && kill "$EVINCE_PID" 2>/dev/null || true
+    for pid in "${CHILD_PIDS[@]}"; do kill "$pid" 2>/dev/null || true; done
     for dir in "${WORK_DIRS[@]}"; do [ -d "$dir" ] && rm -rf "$dir"; done
 }
 trap cleanup EXIT INT TERM
@@ -23,7 +28,7 @@ trap cleanup EXIT INT TERM
 error_msg() { echo "${PROGNAME}: ${2:+$2: }$1" >&2; }
 
 check_dep() {
-    local cmd="$1" pkg="$2"
+    local cmd="$1" pkg="$2" ans
     if ! command -v "$cmd" >/dev/null 2>&1; then
         echo "${PROGNAME}: dependency '${cmd}' (${pkg}) is missing." >&2
         read -p "Install via apt? [y/N] " ans < /dev/tty
@@ -31,39 +36,27 @@ check_dep() {
     fi
 }
 
-# Installs edge-tts (via pipx) the first time it's actually needed, rather
-# than unconditionally at startup -- only --pdf and a standalone --voice
-# preview actually use it.
 ensure_tts() {
     check_dep "pipx" "pipx"
     if ! command -v edge-tts >/dev/null 2>&1; then
         echo "${PROGNAME}: installing edge-tts via pipx..." >&2
-        if ! { pipx ensurepath --quiet && pipx install edge-tts; }; then
-            error_msg "Failed to install edge-tts via pipx."
-            exit 1
-        fi
+        pipx ensurepath --quiet && pipx install edge-tts || { error_msg "Failed to install edge-tts via pipx."; exit 1; }
         export PATH="$PATH:$HOME/.local/bin"
-        if ! command -v edge-tts >/dev/null 2>&1; then
-            error_msg "edge-tts installed but still not found on PATH. Try restarting your shell."
-            exit 1
-        fi
+        command -v edge-tts >/dev/null 2>&1 || { error_msg "edge-tts not found on PATH. Restart your shell."; exit 1; }
     fi
 }
 
 get_clipboard() {
+    local cmd content
     for cmd in xclip xsel wl-paste pbpaste; do
         if command -v "$cmd" >/dev/null 2>&1; then
-            local content
             case "$cmd" in
                 xclip) content=$(xclip -selection clipboard -o 2>/dev/null) ;;
                 xsel)  content=$(xsel --clipboard --output 2>/dev/null) ;;
                 *)     content=$("$cmd" 2>/dev/null) ;;
             esac
             content=$(printf '%s' "$content" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
-            if [ -n "$content" ]; then
-                printf '%s\n' "$content"
-                return 0
-            fi
+            [ -n "$content" ] && { printf '%s\n' "$content"; return 0; }
             error_msg "Clipboard is empty."
             return 1
         fi
@@ -72,16 +65,46 @@ get_clipboard() {
     return 1
 }
 
+chunk_key() {
+    { printf 'voice=%s\nrate=%s\n---\n' "$SELECTED_VOICE" "$SPEECH_RATE"; cat "$1"; } |
+        if command -v sha256sum >/dev/null 2>&1; then awk '{print $1}' < <(sha256sum)
+        elif command -v shasum >/dev/null 2>&1; then awk '{print $1}' < <(shasum -a 256)
+        else python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'; fi
+}
+
+format_bytes() {
+    local bytes="$1"
+    if command -v numfmt >/dev/null 2>&1; then
+        numfmt --to=iec --format="%.1f" "$bytes" 2>/dev/null || printf '%sB' "$bytes"
+    else
+        printf '%sB' "$bytes"
+    fi
+}
+
 print_usage() {
     cat <<EOF
-Usage: ${PROGNAME} [OPTION]... [URL | TARGET]
-Options:
-  --pdf              Convert PDF to MP3
-  --open             Launch file based on extension (.pdf, .mp3, or .*)
-  --voice            Set neural voice
-  --url [LINK]       Download PDF (reads clipboard if LINK is omitted)
-  --version          List script version
-  --help             List help menu
+Usage: ${PROGNAME} [OPTIONS] [URL | TARGET]
+
+Actions:
+  --pdf              Convert target PDF to an MP3 audiobook
+  --open             Open target file (.pdf in evince, .mp3 in mpv, or both)
+  --url [LINK]       Download PDF from LINK (or clipboard if omitted)
+
+Voice & Cache:
+  --voice [NAME]     Set neural voice and preview it (or open gallery if omitted)
+  --rate RATE        Set speech rate (default: ${SPEECH_RATE})
+  --no-cache         Bypass chunk cache for this run
+  --clear-cache      Delete cached chunk audio files
+
+General:
+  --version          Print version and exit
+  --help             Show this help message and exit
+
+Examples:
+  ${PROGNAME} --pdf book.pdf
+  ${PROGNAME} --pdf --open book.pdf
+  ${PROGNAME} --url https://example.com/book.pdf --pdf --open
+  ${PROGNAME} --voice en-US-GuyNeural --rate +15%
 
 Report bugs to: <https://github.com/galaxy-cli/pdftompv/issues>
 EOF
@@ -91,21 +114,24 @@ convert_pdf_to_mp3() {
     check_dep "pdftotext" "poppler-utils"
     ensure_tts
 
-    local pdf="$1" mp3_final="${1%.*}.mp3" start_time=$SECONDS
-    local work_dir=$(mktemp -d -t pdftompv-XXXXXXXX) && WORK_DIRS+=("$work_dir")
-    local txt_file="$work_dir/extracted.txt"
+    local pdf="$1" mp3_final="${1%.*}.mp3"
+    local work_dir
+    work_dir=$(mktemp -d -t pdftompv-XXXXXXXX) && WORK_DIRS+=("$work_dir")
+    local txt_file="$work_dir/extracted.txt" err_log="$work_dir/tts.err" fail_flag="$work_dir/failed"
+    local done_log="$work_dir/done.log"
+
+    : > "$done_log"
+    [ "$use_cache" = true ] && mkdir -p "$CACHE_DIR"
 
     echo "${PROGNAME}: extracting text..." >&2
-    pdftotext -raw "$pdf" "$txt_file" 2>/dev/null
-    if [ ! -s "$txt_file" ]; then error_msg "Extraction failed or file empty" "$pdf"; exit 1; fi
+    if ! pdftotext -raw "$pdf" "$txt_file" 2>"$err_log" || [ ! -s "$txt_file" ]; then
+        [ -s "$err_log" ] && cat "$err_log" >&2
+        error_msg "Extraction failed or file empty" "$pdf"
+        exit 1
+    fi
 
-    # Join into one line (removes the PDF's hard line-wraps) and collapse
-    # dot-leaders/ellipses, then re-wrap at a fixed width so there are real
-    # line boundaries again. 'split -l' below divides by LINE count, so
-    # without this re-wrap step the whole document stays as a single line
-    # and "splitting" always produces exactly one chunk no matter how long
-    # the document is -- silently defeating the parallel rendering and
-    # per-chunk retry logic below.
+    # Flatten PDF line-wraps, normalize ellipses, and wrap at 4000 chars so
+    # 'split -l 1' produces real chunks instead of one giant single line.
     sed ':a;N;$!ba;s/\n/ /g' "$txt_file" | sed 's/\.\.\././g' | fold -w 4000 -s > "$work_dir/clean.txt"
     split -d -a 4 -l 1 "$work_dir/clean.txt" "$work_dir/chunk_"
 
@@ -113,153 +139,186 @@ convert_pdf_to_mp3() {
     local chunks=("$work_dir"/chunk_[0-9]*)
     shopt -u nullglob
     local total=${#chunks[@]}
+    [ "$total" -eq 0 ] && { error_msg "No text content extracted from PDF after cleaning." "$pdf"; exit 1; }
 
-    if [ "$total" -eq 0 ]; then
-        error_msg "No text content extracted from PDF after cleaning." "$pdf"
-        exit 1
-    fi
+    local cache_note="cache: ${CACHE_DIR}"
+    [ "$use_cache" = false ] && cache_note="cache disabled"
+    echo "${PROGNAME}: rendering ${total} segments via [${SELECTED_VOICE}] (${SPEECH_RATE}) (${cache_note})..." >&2
 
-    echo "${PROGNAME}: rendering audiobook segments via [${SELECTED_VOICE}] in parallel..." >&2
-
-    # Scale parallel jobs up to CPU core count (throttled to limit API rate spikes)
-    local max_jobs=$(nproc 2>/dev/null || echo 4)
+    local max_jobs start_ts=$SECONDS
+    max_jobs=$(nproc 2>/dev/null)
+    [[ "$max_jobs" =~ ^[1-9][0-9]*$ ]] || max_jobs=4
+    CHILD_PIDS=()
 
     for chunk in "${chunks[@]}"; do
+        [ -f "$fail_flag" ] && break
         (
-            for attempt in {1..3}; do
-                if edge-tts --file "$chunk" --write-media "${chunk}.mp3" --rate=+25% --voice "$SELECTED_VOICE" >/dev/null 2>&1; then
+            local key cached_mp3 target_mp3 part_mp3 attempt sz human_sz base_name done_now
+            base_name=$(basename "$chunk")
+            part_mp3="${chunk}.mp3.part"
+
+            finish_chunk() {
+                mv -f "$part_mp3" "${chunk}.mp3"
+                sz=$(stat -c%s "${chunk}.mp3" 2>/dev/null || wc -c < "${chunk}.mp3")
+                human_sz=$(format_bytes "$sz")
+                printf 'done\n' >> "$done_log"
+                done_now=$(wc -l < "$done_log" 2>/dev/null || echo 1)
+                printf '%s: finished %s (%s) [%s/%s] (%ds)\n' \
+                    "$PROGNAME" "$base_name" "$human_sz" "$done_now" "$total" "$((SECONDS - start_ts))" >&2
+            }
+
+            if [ "$use_cache" = true ]; then
+                key=$(chunk_key "$chunk")
+                cached_mp3="${CACHE_DIR}/${key}.mp3"
+                target_mp3="${CACHE_DIR}/${key}.mp3.tmp.$$"
+                if [ -s "$cached_mp3" ] && cp "$cached_mp3" "$part_mp3" && [ -s "$part_mp3" ]; then
+                    finish_chunk
                     exit 0
                 fi
+            else
+                target_mp3="$part_mp3"
+            fi
+
+            for attempt in 1 2 3; do
+                [ -f "$fail_flag" ] && { [ "$use_cache" = true ] && rm -f "$target_mp3"; rm -f "$part_mp3"; exit 1; }
+                if edge-tts --file "$chunk" --write-media "$target_mp3" --rate="$SPEECH_RATE" --voice "$SELECTED_VOICE" 2>>"$err_log" && [ -s "$target_mp3" ]; then
+                    if [ "$use_cache" = true ]; then
+                        mv -f "$target_mp3" "$cached_mp3"
+                        cp "$cached_mp3" "$part_mp3"
+                    fi
+                    finish_chunk
+                    exit 0
+                fi
+                rm -f "$target_mp3" "$part_mp3"
                 sleep 2
             done
+
+            : > "$fail_flag"
             error_msg "Chunk processing failure after 3 attempts" "$chunk"
             exit 1
         ) &
+        CHILD_PIDS+=($!)
 
-        # Keep job counts within thread pool bounds
-        while [ $(jobs -r | wc -l) -ge "$max_jobs" ]; do
+        while [ "$(jobs -r | wc -l)" -ge "$max_jobs" ] && [ ! -f "$fail_flag" ]; do
             sleep 0.2
         done
     done
 
-    # --- LIVE PROCESSING TIMER LOOP ---
-    local elapsed=0
-    while true; do
-        local running_jobs=$(jobs -r | wc -l)
-        [ "$running_jobs" -eq 0 ] && break
-
-        local completed_files=$(find "$work_dir" -name "chunk_*.mp3" -type f | wc -l)
-        echo -ne "${PROGNAME}: Processing... [Time elapsed: ${elapsed}s] [Chunks complete: ${completed_files}/${total}]\r" >&2
-
-        sleep 1
-        ((elapsed++))
+    while [ "$(jobs -r | wc -l)" -gt 0 ]; do
+        sleep 0.25
     done
-    echo "" >&2
 
-    # Verify all compiled chunks successfully generated matching media pieces
+    for pid in "${CHILD_PIDS[@]}"; do wait "$pid" 2>/dev/null || true; done
+    CHILD_PIDS=()
+
+    if [ -f "$fail_flag" ]; then
+        [ -s "$err_log" ] && { echo "${PROGNAME}: edge-tts diagnostic output:" >&2; tail -n 10 "$err_log" >&2; }
+        error_msg "Audio synthesis aborted due to one or more failed chunks."
+        exit 1
+    fi
+
     for chunk in "${chunks[@]}"; do
-        if [ ! -s "${chunk}.mp3" ]; then
-            error_msg "Audio synthesis step incomplete due to job execution tracking faults."
-            exit 1
-        fi
+        [ -s "${chunk}.mp3" ] || { error_msg "Audio synthesis step incomplete." "$chunk"; exit 1; }
     done
 
     echo "${PROGNAME}: stitching processed binary audio tracks..." >&2
-    cat "$work_dir"/chunk_[0-9]*.mp3 > "$mp3_final"
+    if ! cat "$work_dir"/chunk_[0-9]*.mp3 > "$mp3_final" || [ ! -s "$mp3_final" ]; then
+        error_msg "Failed to stitch output MP3" "$mp3_final"
+        exit 1
+    fi
     echo "${PROGNAME}: complete -> ${mp3_final}" >&2
 }
 
-# --- PARSE COMMAND LINE ARGUMENTS ---
-[ $# -eq 0 ] && print_usage && exit 2
-do_pdf=false; do_open=false; use_url=false; voice_test=false; input=""
+if [ $# -eq 0 ]; then
+    error_msg "Missing arguments. Try '${PROGNAME} --help' for usage information."
+    exit 2
+fi
+
+do_pdf=false; do_open=false; use_url=false; voice_test=false; show_gallery=false
+use_cache=true; do_clear_cache=false; input=""
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --pdf)  do_pdf=true; shift ;;
-        --open) do_open=true; shift ;;
-        --version) echo "${PROGNAME} ${VERSION}"; exit 0 ;;
-        --help)    print_usage; exit 0 ;;
+        --pdf)         do_pdf=true; shift ;;
+        --open)        do_open=true; shift ;;
+        --no-cache)    use_cache=false; shift ;;
+        --clear-cache) do_clear_cache=true; shift ;;
+        --version)     echo "${PROGNAME} ${VERSION}"; exit 0 ;;
+        --help)        print_usage; exit 0 ;;
         --voice)
-            if [ -z "$2" ]; then
-                gallery_url="https://json2video.com/ai-voices/azure/voices/"
-                if command -v xdg-open >/dev/null 2>&1; then
-                    echo "Opening Azure voice gallery in your browser..." >&2
-                    xdg-open "$gallery_url" >/dev/null 2>&1 &
-                else
-                    echo "Azure voice gallery: $gallery_url" >&2
-                fi
-                exit 0
-            fi
-            SELECTED_VOICE="$2"; voice_test=true; shift 2 ;;
+            if [ -z "${2:-}" ] || [[ "$2" == -* ]]; then show_gallery=true; shift
+            else SELECTED_VOICE="$2"; voice_test=true; shift 2; fi ;;
+        --rate)
+            [ -z "${2:-}" ] || [[ "$2" == -* ]] && { error_msg "Option '--rate' requires an argument. Try '${PROGNAME} --help'."; exit 2; }
+            SPEECH_RATE="$2"; shift 2 ;;
         --url)
             use_url=true
-            if [ -n "$2" ] && [[ "$2" != -* ]]; then input="$2"; shift 2; else input=$(get_clipboard) || exit 1; shift 1; fi ;;
-        -*)     error_msg "Unrecognized option '$1'"; exit 2 ;;
-        *)      input="$1"; shift ;;
+            if [ -n "${2:-}" ] && [[ "$2" != -* ]]; then input="$2"; shift 2
+            else input=$(get_clipboard) || exit 1; shift 1; fi ;;
+        -*)            error_msg "Unrecognized option '$1'. Try '${PROGNAME} --help'."; exit 2 ;;
+        *)             input="$1"; shift ;;
     esac
 done
 
-# Short-circuit for solo voice testing
+if [ "$do_clear_cache" = true ]; then
+    [ -d "$CACHE_DIR" ] && rm -rf "$CACHE_DIR" && echo "${PROGNAME}: cleared cache '${CACHE_DIR}'." >&2 \
+        || echo "${PROGNAME}: cache '${CACHE_DIR}' does not exist." >&2
+    [ "$do_pdf" = false ] && [ "$do_open" = false ] && [ "$voice_test" = false ] && [ "$show_gallery" = false ] && [ -z "$input" ] && exit 0
+fi
+
+if [ "$show_gallery" = true ]; then
+    gallery_url="https://json2video.com/ai-voices/azure/voices/"
+    command -v xdg-open >/dev/null 2>&1 && { echo "Opening Azure voice gallery..." >&2; xdg-open "$gallery_url" >/dev/null 2>&1 & } \
+        || echo "Azure voice gallery: $gallery_url" >&2
+    exit 0
+fi
+
 if [ "$voice_test" = true ] && [ -z "$input" ] && [ "$do_pdf" = false ] && [ "$do_open" = false ]; then
     check_dep "mpv" "mpv"
     ensure_tts
     work_dir=$(mktemp -d -t pdftompv-XXXXXXXX) && WORK_DIRS+=("$work_dir")
-    edge-tts --text "Hello! Previewing voice profile." --write-media "$work_dir/t.mp3" --rate=+25% --voice "$SELECTED_VOICE" >/dev/null 2>&1
-    mpv "$work_dir/t.mp3"; exit 0
+    edge-tts --text "Hello! Previewing voice profile." --write-media "$work_dir/t.mp3" --rate="$SPEECH_RATE" --voice "$SELECTED_VOICE" >/dev/null 2>&1 && [ -s "$work_dir/t.mp3" ] \
+        || { error_msg "Failed to synthesize voice preview for '${SELECTED_VOICE}' at rate '${SPEECH_RATE}'."; exit 1; }
+    mpv "$work_dir/t.mp3"
+    exit $?
 fi
 
-[ -z "$input" ] && { error_msg "Missing target file or URL"; exit 2; }
+[ -z "$input" ] && { error_msg "Missing target file or URL. Try '${PROGNAME} --help'."; exit 2; }
 [[ "$input" =~ ^https?:// ]] && use_url=true
 
-# Handle URL Downloading
 if [ "$use_url" = true ]; then
     check_dep "wget" "wget"
     clean_url="${input%%\?*}"
     filename=$(basename "$clean_url")
-    filename=$(python3 -c "import urllib.parse; print(urllib.parse.unquote('''$filename'''))")
+    command -v python3 >/dev/null 2>&1 && filename=$(python3 -c 'import sys, urllib.parse; print(urllib.parse.unquote(sys.argv[1]))' "$filename")
     [[ "$filename" != *.pdf ]] && filename="${filename%.*}.pdf"
     [ -z "$filename" ] && filename="downloaded_document.pdf"
     wget -q --show-progress -O "$filename" "$input" || exit 1
     input="$filename"
 fi
 
-# Standardize File Extensions & Track Suffix Intent
 base="${input%.*}"
 if [ "$use_url" = true ] || { [[ "$input" == *.* ]] && [[ "$input" != *.pdf && "$input" != *.mp3 ]]; }; then
     mode="wildcard"
-elif [[ "$input" == *.pdf ]]; then
-    mode="pdf"
-elif [[ "$input" == *.mp3 ]]; then
-    mode="mp3"
-elif [[ "$input" != *.* ]]; then
-    # No extension at all -- treat as an implicit PDF target. This used to
-    # fall through to the generic error below even though that message
-    # explicitly says ".* " (any extension) is acceptable.
-    mode="pdf"
-else
-    error_msg "Target must end in .pdf, .mp3, or .*"; exit 2
+elif [[ "$input" == *.pdf ]]; then mode="pdf"
+elif [[ "$input" == *.mp3 ]]; then mode="mp3"
+elif [[ "$input" != *.* ]]; then mode="pdf"
+else error_msg "Target must end in .pdf, .mp3, or .*"; exit 2
 fi
 
-# Execute Operational Chain
 [ "$do_pdf" = true ] && convert_pdf_to_mp3 "${base}.pdf"
 
 if [ "$do_open" = true ]; then
-    case "$mode" in
-        pdf)      check_dep "evince" "evince"
-                  [ -f "${base}.pdf" ] && evince "${base}.pdf" >/dev/null 2>&1 || { error_msg "PDF missing" "${base}.pdf"; exit 1; } ;;
-        mp3)      check_dep "mpv" "mpv"
-                  [ -f "${base}.mp3" ] && mpv "${base}.mp3" || { error_msg "MP3 missing" "${base}.mp3"; exit 1; } ;;
-        wildcard) check_dep "evince" "evince"
-                  check_dep "mpv" "mpv"
-                  if [ -f "${base}.pdf" ]; then
-                      # Backgrounded directly in this shell (not inside a
-                      # subshell) so EVINCE_PID is actually visible to the
-                      # cleanup() trap -- a subshell assignment here would
-                      # be discarded the instant the subshell exits,
-                      # silently leaving evince un-killable on exit.
-                      evince "${base}.pdf" >/dev/null 2>&1 &
-                      EVINCE_PID=$!
-                  fi
-                  [ -f "${base}.mp3" ] && mpv "${base}.mp3" || { error_msg "MP3 missing" "${base}.mp3"; exit 1; } ;;
-    esac
+    if [[ "$mode" == "pdf" || "$mode" == "wildcard" ]] && [ -f "${base}.pdf" ]; then
+        check_dep "evince" "evince"
+        evince "${base}.pdf" >/dev/null 2>&1 &
+        EVINCE_PID=$!
+    elif [ "$mode" = "pdf" ]; then
+        error_msg "PDF missing" "${base}.pdf"; exit 1
+    fi
+
+    if [[ "$mode" == "mp3" || "$mode" == "wildcard" ]] || { [ "$mode" = "pdf" ] && [ "$do_pdf" = true ]; }; then
+        check_dep "mpv" "mpv"
+        [ -f "${base}.mp3" ] && mpv "${base}.mp3" || { error_msg "MP3 missing" "${base}.mp3"; exit 1; }
+    fi
 fi

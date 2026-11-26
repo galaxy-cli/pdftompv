@@ -1,110 +1,107 @@
 # pdftompv
 
-A command-line tool that converts PDF documents into AI-narrated MP3
-audiobooks, using `pdftotext` for extraction and Microsoft Edge's neural
-text-to-speech engine (`edge-tts`) for narration. It can also open a PDF
-and its matching audio track side by side, so you can read along while
-listening.
+Convert PDF documents into MP3 audiobooks using `pdftotext`, `edge-tts` (Microsoft Edge neural text-to-speech), and `mpv`, with optional `evince` PDF viewing, URL/clipboard downloads, and persistent chunk caching.
+
+---
 
 ## Features
 
-- **Parallel rendering**: splits the extracted text into chunks and
-  synthesizes them concurrently (scaled to your CPU core count), with
-  automatic retries on a chunk that fails.
-- **Live progress**: a single-line, in-place status display showing
-  elapsed time and how many chunks have completed.
-- **Synchronized playback**: `--open` on a non-PDF/MP3 target launches the
-  PDF in your document viewer and the audiobook in `mpv` together.
-- **Clipboard-aware URL input**: `--url` with no link reads a URL straight
-  from your clipboard (works on X11, Wayland, and macOS).
-- **Dependencies installed on demand**: each tool (`pdftotext`, `edge-tts`,
-  `wget`, `mpv`, `evince`) is only checked for and offered for install the
-  first time an operation actually needs it — not all five up front.
+* **Parallel audiobook rendering:** Extracts text with `pdftotext -raw`, splits into ~4,000-character segments, and renders chunks in parallel up to CPU core count.
+* **Live per-chunk progress:** Prints each completed chunk with its file size, current count out of total, and elapsed time as jobs finish.
+* **Persistent chunk caching:** Stores rendered chunk MP3s under `${XDG_CACHE_HOME:-$HOME/.cache}/pdftompv` keyed by voice, speech rate, and chunk content so interrupted runs or repeated builds reuse completed segments.
+* **Voice preview and gallery:** Preview a neural voice at your chosen speech rate or open the voice gallery.
+* **URL and clipboard support:** Download a PDF from a URL or directly from the clipboard.
+* **Integrated playback and viewing:** Open `.pdf` files in `evince`, `.mp3` files in `mpv` with interactive terminal controls, or both together.
 
-## Requirements
+---
 
-Installed automatically on first use (you'll be prompted via `apt`), or
-install ahead of time:
+## Dependencies
 
-```bash
-sudo apt update && sudo apt install poppler-utils wget mpv evince pipx
-pipx ensurepath
-```
+* **Required for PDF extraction:** `pdftotext` (`poppler-utils`)
+* **Required for TTS synthesis:** `edge-tts` (installed automatically via `pipx` when needed) and `pipx`
+* **Required for audio playback:** `mpv`
+* **Required for PDF viewing (`--open`):** `evince`
+* **Optional tools:** `wget` (for `--url`), `xclip` / `xsel` / `wl-paste` / `pbpaste` (for clipboard URLs), and `sha256sum` / `shasum` / `python3` (for cache keys)
 
-| Tool | Needed for |
-|---|---|
-| `poppler-utils` (`pdftotext`) | `--pdf` (text extraction) |
-| `pipx` + `edge-tts` | `--pdf`, and a standalone `--voice` preview |
-| `wget` | `--url` (downloading) |
-| `evince` | `--open` on a `.pdf` or wildcard target |
-| `mpv` | `--open` on a `.mp3` or wildcard target, and voice previews |
+If a system package is missing, `pdftompv` prompts to install it via `apt`.
 
-## Installation
-
-```bash
-chmod +x pdftompv
-mv pdftompv ~/.local/bin/
-```
-(or symlink it there if you're keeping the script elsewhere)
+---
 
 ## Usage
 
 ```text
-Usage: pdftompv [OPTION]... [URL | TARGET]
-Options:
-  --pdf              Convert PDF to MP3
-  --open             Launch file based on extension (.pdf, .mp3, or .*)
-  --voice            Set neural voice
-  --url [LINK]       Download PDF (reads clipboard if LINK is omitted)
-  --version          List script version
-  --help             List help menu
+Usage: pdftompv [OPTIONS] [URL | TARGET]
 ```
 
-### How a target resolves
+### Actions
 
-| Target | Mode | `--open` behavior |
-|---|---|---|
-| `book.pdf` (or a name with no extension at all) | pdf | Opens the PDF in evince |
-| `book.mp3` | mp3 | Plays the MP3 in mpv |
-| `book.epub`, a URL, or anything else with a different extension | wildcard | Opens the matching `.pdf` in evince (if present) *and* plays the matching `.mp3` in mpv, together |
+| Flag | Description |
+| :--- | :--- |
+| `--pdf` | Convert target PDF to an MP3 audiobook |
+| `--open` | Open target file (`.pdf` in `evince`, `.mp3` in `mpv`, or both) |
+| `--url [LINK]` | Download PDF from `LINK` (or read URL from clipboard if omitted) |
 
-`--pdf` always converts `<base>.pdf` → `<base>.mp3` regardless of mode, so
-the wildcard/no-extension cases just determine what `--open` launches.
+### Voice & Cache
+
+| Flag | Description |
+| :--- | :--- |
+| `--voice [NAME]` | Set neural voice and play a short preview (or open voice gallery if omitted) |
+| `--rate RATE` | Set speech rate (default: `+25%`) |
+| `--no-cache` | Bypass chunk cache reads and writes for this run |
+| `--clear-cache` | Delete cached chunk audio files |
+
+### General
+
+| Flag | Description |
+| :--- | :--- |
+| `--version` | Print version information and exit |
+| `--help` | Show usage help and exit |
+
+---
 
 ## Examples
 
-**Download, convert, and read-along in one step:**
+Convert a PDF to an MP3 audiobook:
+
 ```bash
-pdftompv --url https://example.com/document.pdf --pdf --open
+pdftompv --pdf "Introduction to Linux.pdf"
 ```
 
-**Same, but grab the link from your clipboard** (copy a PDF link first):
+Convert a PDF and open both the PDF viewer (`evince`) and audio player (`mpv`):
+
 ```bash
-pdftompv --url --pdf --open
+pdftompv --pdf --open "Introduction to Linux.pdf"
 ```
 
-**Convert a local PDF with a specific voice:**
+Download a PDF from a URL, convert it, and open it:
+
 ```bash
-pdftompv --pdf --voice en-US-GuyNeural my_book.pdf
+pdftompv --url "[https://example.com/guide.pdf](https://example.com/guide.pdf)" --pdf --open
 ```
 
-**Just listen to an already-converted audiobook:**
+Preview a voice and speech rate before rendering:
+
 ```bash
-pdftompv --open my_book.mp3
+pdftompv --voice en-US-GuyNeural --rate +15%
 ```
 
-**Preview a voice without converting anything:**
+Bypass or clear the chunk cache:
+
 ```bash
-pdftompv --voice en-US-GuyNeural
+pdftompv --no-cache --pdf book.pdf
+pdftompv --clear-cache
 ```
 
-**Browse available voices:**
-```bash
-pdftompv --voice
-```
+---
 
-## Notes
+## How Caching & Recovery Work
 
-- Ctrl+C at any point cancels cleanly — temp files are removed and the
-  document viewer is closed automatically.
-- The final MP3 is written alongside the source PDF as `<name>.mp3`.
+* **Cache location:** `${XDG_CACHE_HOME:-$HOME/.cache}/pdftompv`
+* **Cache key:** Derived from `SELECTED_VOICE`, `SPEECH_RATE`, and the text of each chunk. Changing voices or rates creates distinct keys without overwriting existing cached audio.
+* **Early failure abort:** If a chunk fails after 3 retries, `pdftompv` stops scheduling new chunks, terminates active worker processes on cleanup, and prints `edge-tts` diagnostic output from the working directory before exiting.
+
+---
+
+## Project & Bug Reports
+
+* Repository & issues: <https://github.com/galaxy-cli/pdftompv/issues>
